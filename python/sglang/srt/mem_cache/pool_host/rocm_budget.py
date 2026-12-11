@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Per local rank, pinned host memory left to RCCL, AITER and torch.
-ROCM_PINNED_RESERVE_BYTES: int = 2 * (1024**3)
+ROCM_PINNED_RESERVE_BYTES: int = 4 * (1024**3)
 
 
 def rocm_pinnable_share_bytes(
