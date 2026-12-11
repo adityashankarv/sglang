@@ -1852,8 +1852,8 @@ def triton_sparse_mla_fwd(
             "dcp_remap requires sparse_mla_prefill_gfx950 support"
         )
         print_info_once(
-            "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows, at most 16 "
-            "heads and a KV pool within 31-bit offsets; long prefill stays on Triton"
+            "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows and at most 16 "
+            "heads; long prefill stays on Triton"
         )
     if base_ctas > num_cu:
         # The single-pass kernel needs H <= 16 or a power of two (DCP decode

@@ -247,12 +247,12 @@ def pick_block_m_a4w4(
     if rows_per_expert <= 32:
         return 32
     # BM=128 halves weight HBM reads when experts fill 1 block (~64..115 rows)
-    # or >=3 blocks (>=220 rows, e.g. 16k chunks), avoiding 2-block (~146 rows)
-    # padding overhead, while keeping y under the 4 GiB 32-bit buffer limit.
+    # or >=3 blocks (>=220 rows, e.g. 16k/32k chunks), avoiding 2-block (~146 rows)
+    # padding overhead, while keeping each 512-col y chunk under the 4 GiB SRD limit.
     max_rows_128 = -(-(num_tokens * top_k + num_experts * 128 - top_k) // 128) * 128
     if (
         (56 <= rows_per_expert <= 115 or rows_per_expert >= 220)
-        and max_rows_128 * hidden * 2 < (1 << 32)
+        and max_rows_128 * _Y_CHUNK_COLS * 2 < (1 << 32)
     ):
         return 128
     return 64

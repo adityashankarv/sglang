@@ -58,10 +58,11 @@ _COLUMN_TAIL_MAX_TOKENS_K31 = 1024
 # shared-expert all-reduce.
 _UP_PROJ_COLUMN_SPLIT_MIN_TOKENS = 2048
 _ROW_SHARDED_TAIL_MIN_TOKENS = 1024
-# From this many per-rank rows (>= 24576 total tokens at TP8) pipeline the A8W4
+# From this many per-rank rows (> 32768 total tokens at TP8) pipeline the A8W4
 # routed MoE and latent reduce-scatter across two rank-major chunks on eager batches.
-# Below ~24k tokens, 2-chunk doubles expert weight loads and padding (+28..36 ms) > RS saved.
-_TWO_CHUNK_MOE_MIN_ROWS = 3072
+# Up to 32k tokens (rows=4096), 1-chunk BM=128 with per-chunk y_rsrc beats 2-chunk
+# (~241 ms vs ~275 ms/92L) because 2-chunk doubles expert weight loads and tile padding.
+_TWO_CHUNK_MOE_MIN_ROWS = 4097
 # from here sglang's A8W4 GEMMs beat AITER's fused_moe (MI350X)
 _A8W4_MOE_MIN_TOKENS = 2048
 
@@ -1007,11 +1008,13 @@ class KimiK3MoEHip:
 
     @cached_property
     def _a8w4_moe_max_tokens(self) -> int:
-        """The down GEMM's output holds up to T * top_k + E * block_m sorted rows and
-        must stay under 4 GB."""
+        """The down GEMM's output holds up to T * top_k + E * block_m sorted rows;
+        each 512-column chunk uses its own 32-bit raw_buffer descriptor (< 4 GiB)."""
+        from sglang.kernels.ops.moe.k3_a8w4_gfx950 import _Y_CHUNK_COLS
+
         experts = self.moe.experts
-        max_rows = ((1 << 32) - 1) // (2 * experts.w2_weight.shape[1])
-        return (max_rows - experts.num_experts * 64) // 16
+        max_rows = ((1 << 32) - 1) // (2 * _Y_CHUNK_COLS)
+        return (max_rows - experts.num_experts * 128) // 16
 
     def forward_routed_a8w4(
         self,

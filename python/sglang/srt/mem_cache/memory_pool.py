@@ -1321,6 +1321,28 @@ class MambaPool:
             # IS_KDA path + the g_cache layout). Read by the backend metadata to
             # decide the per-K (KDA) vs scalar (GDN) flush/advance handling.
             self.replayssm_is_kda = bool(_replayssm_on and cache_params.is_kda)
+            # Cross-step KDA ReplaySSM lazy-fold: per-slot pending accept length
+            # for covered wide layers (armed by sgl-amd-mono wide launch; stays
+            # idle/unarmed otherwise so non-wide paths are unchanged).
+            self.replayssm_pending_accept_len = (
+                torch.zeros((size + 1,), dtype=torch.int32, device=device)
+                if (
+                    self.replayssm_spec_fold
+                    and self.replayssm_is_kda
+                    and not self.replayssm_request_ring
+                )
+                else None
+            )
+            self._kda_lazy_fold_armed = False
+            self._kda_lazy_fold_dirty = False
+            self._kda_lazy_start_layer = (
+                1
+                if (
+                    len(self.mamba_layer_ids) > 1
+                    and self.mamba_layer_ids[0] == 0
+                )
+                else 0
+            )
             # Decode ReplaySSM remains keyed by persistent mamba slots.
             self.replayssm_write_pos = (
                 torch.zeros((size + 1,), dtype=torch.int32, device=device)
@@ -1435,8 +1457,77 @@ class MambaPool:
             (time.perf_counter() - started) * 1000,
         )
 
+    def arm_kda_lazy_fold(self, *, start_layer: Optional[int] = None) -> bool:
+        """Arm cross-step KDA ReplaySSM lazy-fold for layers ``start_layer:``."""
+        if (
+            getattr(self, "replayssm_pending_accept_len", None) is None
+            or os.environ.get("SGLANG_KDA_REPLAYSSM_LAZY_FOLD", "1") == "0"
+        ):
+            return False
+        if start_layer is not None:
+            if self._kda_lazy_fold_armed and start_layer != self._kda_lazy_start_layer:
+                return False
+            self._kda_lazy_start_layer = int(start_layer)
+        self._kda_lazy_fold_armed = True
+        return True
+
+    def clear_kda_lazy_fold(self, indices: torch.Tensor) -> None:
+        """Zero pending lazy-fold lengths for cleared/overwritten slots."""
+        pending = getattr(self, "replayssm_pending_accept_len", None)
+        if pending is None:
+            return
+        if not self._kda_lazy_fold_dirty and not torch.cuda.is_current_stream_capturing():
+            return
+        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+            clear_kda_replayssm_pending,
+        )
+
+        clear_kda_replayssm_pending(pending, indices, null_block_id=-1)
+
+    def flush_kda_lazy_fold(
+        self, indices: Optional[torch.Tensor] = None, *, in_graph: bool = False
+    ) -> None:
+        """Fold any pending lazy-fold steps for ``indices`` (or all slots if None)."""
+        pending = getattr(self, "replayssm_pending_accept_len", None)
+        if pending is None:
+            return
+        capturing = torch.cuda.is_current_stream_capturing()
+        if not in_graph and not capturing:
+            if not self._kda_lazy_fold_armed or not self._kda_lazy_fold_dirty:
+                return
+        elif not self._kda_lazy_fold_armed and not in_graph:
+            return
+        if os.environ.get("SGLANG_KDA_REPLAYSSM_LAZY_FOLD", "1") == "0":
+            return
+        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+            flush_kda_replayssm_pending_all_layers,
+        )
+
+        if indices is None:
+            indices = torch.arange(
+                1, self.size + 1, dtype=torch.int32, device=pending.device
+            )
+            flush_kda_replayssm_pending_all_layers(
+                self.mamba_cache,
+                indices,
+                pending,
+                start_layer=self._kda_lazy_start_layer,
+                null_block_id=-1,
+            )
+            if not capturing:
+                self._kda_lazy_fold_dirty = False
+            return
+        flush_kda_replayssm_pending_all_layers(
+            self.mamba_cache,
+            indices,
+            pending,
+            start_layer=self._kda_lazy_start_layer,
+            null_block_id=-1,
+        )
+
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        self.clear_kda_lazy_fold(indices)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
@@ -1486,6 +1577,7 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        self.flush_kda_lazy_fold(src_indices)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]
@@ -1513,10 +1605,12 @@ class MambaPool:
             self._copy_temporal_slots(src_indices=src_indices, dst_indices=dst_indices)
         if self.replayssm_write_pos is not None:
             self.replayssm_write_pos[dst_indices] = 0
+        self.clear_kda_lazy_fold(dst_indices)
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 
     def get_cpu_copy(self, indices):
+        self.flush_kda_lazy_fold(indices)
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1544,6 +1638,7 @@ class MambaPool:
             conv_cpu, temporal_cpu, _ = mamba_cache_cpu
         else:
             conv_cpu, temporal_cpu = mamba_cache_cpu
+        self.clear_kda_lazy_fold(indices)
         current_platform.synchronize()
         for i, conv in enumerate(self.mamba_cache.conv):
             conv[:, indices] = conv_cpu[i].to(conv.device, non_blocking=True)

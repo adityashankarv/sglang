@@ -1575,6 +1575,7 @@ DEVI void grp_walk(
     uint16_t* __restrict__ o,
     char* __restrict__ trash,
     float* __restrict__ track_state,
+    int seq_n,
     long tc,
     long bos,
     long len,
@@ -1589,7 +1590,7 @@ DEVI void grp_walk(
   StageNone st;
   SYNC();
   for (int c = 0; c < nch; ++c) {
-    if (OUT && c == tc) store_recur_state(S, track_state, 0, H, h, sw, lg, lr);
+    if (OUT && c == tc) store_recur_state(S, track_state, seq_n, H, h, sw, lg, lr);
     const int L = (len - (long)c * KC) < KC ? (int)(len - (long)c * KC) : KC;
     recur_chunk_p<VS, StageNone, OUT, UV>(
         S, smem + (c & 1) * RecurPF<VS>::STRIDE, st, o, trash, bos + (long)c * KC, L, H, h, sw, wu, lane, lg, lr);
@@ -1648,6 +1649,7 @@ DEVI void grp_walk1(
     uint16_t* __restrict__ o,
     char* __restrict__ trash,
     float* __restrict__ track_state,
+    int seq_n,
     long tc,
     long bos,
     long len,
@@ -1671,7 +1673,7 @@ DEVI void grp_walk1(
   ch.stage_vt(smem, tid);
   SYNC();
   for (int c = 0; c < nch; ++c) {
-    if (OUT && c == tc) store_recur_state(S, track_state, 0, H, h, w, lg, lr);
+    if (OUT && c == tc) store_recur_state(S, track_state, seq_n, H, h, w, lg, lr);
     fetch(c + 1);
     StageGrp<LM> st{smem + ((c + 1) & 1) * RecurPF<1>::STRIDE, ch, tid};
     const int L = (len - (long)c * KC) < KC ? (int)(len - (long)c * KC) : KC;
@@ -1717,11 +1719,13 @@ DEVI void grp_load(
     SYNC();
   }
 }
-// one sequence (N == 1) as G groups of gc chunks whose chunk chains are walked in parallel.  Pass 0: group 0
-// from the initial state (outputs; its end state is the entry state E_1 of group 1) and, for groups 1..G-2,
-// the end state B_g from a zero state and the transition M_g = prod_c (diag(decay_c) - W_c^T Kg_c) (the same
-// step from the identity with zero values).  kda_recur_grp_scan chains E_{g+1} = E_g M_g + B_g, then pass 1
-// walks groups 1..G-1 from E_g.  gst holds E, B and M as three [G, H, 128, 128] fp32 arrays.
+// N >= 1 sequences each split into up to G groups of gc chunks walked in parallel.  For each sequence n with
+// G_n = clamp(ceil(nch_n / gc), 1, G) active groups:
+//   Pass 0: group 0 from h0 (outputs; writes ht directly if G_n == 1, else E_1) and, for groups 1..G_n-2,
+//           the end state B_g from zero and transition M_g from identity with zero values.
+//   Scan:   kda_recur_grp_scan chains E_{g+1} = E_g M_g + B_g for g = 1..G_n-2 in fp32.
+//   Pass 1: walks groups 1..G_n-1 from E_g (outputs; group G_n-1 writes final state ht).
+// gst holds [N, 3, G, H, 128, 128] fp32 (E, B, M per sequence).
 template <int VS, class ST>
 DEVI void kda_recur_body_grp(
     char* smem,
@@ -1737,6 +1741,7 @@ DEVI void kda_recur_body_grp(
     float* __restrict__ gst,
     char* __restrict__ trash,
     int H,
+    int N,
     int64_t sv_t,
     int G,
     int gc,
@@ -1748,35 +1753,49 @@ DEVI void kda_recur_body_grp(
   const int lane = tid & 63;
   const int lg = lane >> 4;
   const int lr = lane & 15;
+  const int items_per_seq = pass ? (G - 1) : (2 * G - 3);
+  const int total_items = N * items_per_seq;
   int ph, pt;
-  if (slots[0] < 0) return;
-  recur_wg_map<VS>(bid, pass ? G - 1 : 2 * G - 3, H, ph, pt);
-  const int it = ph / H;
-  const int h = ph - it * H;
+  recur_wg_map<VS>(bid, total_items, H, ph, pt);
+  const int it_all = ph / H;
+  const int h = ph - it_all * H;
+  const int p = it_all / items_per_seq;
+  const int it = it_all - p * items_per_seq;
+  if (recur_padded(p, cu, N)) return;
+  const RecurSeq sq = recur_seq(p, cu, N);
+  const int n = sq.n;
+  if (slots[n] < 0) return;
+  const int nch_all = sq.nch;
+  if (nch_all <= 0) return;
+  const int G_n_raw = (nch_all + gc - 1) / gc;
+  const int G_n = G_n_raw < G ? G_n_raw : G;
   // mode 0: true state (outputs, tracking), 1: zero state (B_g), 2: identity state and zero values (M_g)
   const int grp = pass ? it + 1 : (it < G - 1 ? it : it - G + 2);
   const int mode = pass ? 0 : (it < G - 1 ? (it ? 1 : 0) : 2);
-  const long bos0 = (long)cu[0];
-  const long tlen = (long)cu[1] - bos0;
-  const int nch_all = (int)((tlen + KC - 1) / KC);
-  const int c0 = grp * gc < nch_all ? grp * gc : nch_all;
-  const int nch = nch_all - c0 < gc ? nch_all - c0 : gc;
-  const long bos = bos0 + (long)c0 * KC;
-  const long len = tlen - (long)c0 * KC;
+  if (pass) {
+    if (grp >= G_n) return;
+  } else if (mode != 0) {
+    if (grp >= G_n - 1) return;
+  }
+  const int c0 = grp * gc;
+  const int nch = (grp == G_n - 1) ? (nch_all - c0) : gc;
+  const long bos = sq.bos + (long)c0 * KC;
+  const long len = sq.len - (long)c0 * KC;
   const size_t hs = (size_t)KD * KD;
   const size_t gs = (size_t)G * H * hs;
+  float* const gst_n = gst + (size_t)n * 3 * gs;
   const size_t bstride = (size_t)H * GB_BYTES;
-  const char* gbase = gbuf + ((size_t)c0 * H + h) * GB_BYTES;
+  const char* gbase = gbuf + ((size_t)(sq.pre + c0) * H + h) * GB_BYTES;
   if (wu < NM) {
     const int sw = wu + NM * pt;
     f32x4 S[8];
     if (pass) {
-      const float* src = gst + ((size_t)grp * H + h) * hs;
+      const float* src = gst_n + ((size_t)grp * H + h) * hs;
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt)
         S[mt] = ld_state4(src + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
     } else if (mode == 0) {
-      const ST* src = h0 + ((size_t)slots[0] * H + h) * hs;
+      const ST* src = h0 + ((size_t)slots[n] * H + h) * hs;
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt)
         S[mt] = ld_state4(src + (16 * sw + lr) * KD + 16 * mt + 4 * lg);
@@ -1787,36 +1806,41 @@ DEVI void kda_recur_body_grp(
         for (int i = 0; i < 4; ++i)
           S[mt][i] = (mode == 2 && 16 * sw + lr == 16 * mt + 4 * lg + i) ? 1.f : 0.f;
     }
-    const long tc = (track_state && mode == 0) ? (long)track_chunk_idx[0] - c0 : -1;
+    const long tc = (track_state && mode == 0) ? (long)track_chunk_idx[n] - c0 : -1;
     if (nch > 0) {
       if constexpr (VS == 1) {
         if (mode == 0)
           grp_walk1<0, true, true>(
-              S, smem, gbase, bstride, v, o, trash, track_state, tc, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
+              S, smem, gbase, bstride, v, o, trash, track_state, n, tc, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
         else if (mode == 1)
           grp_walk1<1, false, true>(
-              S, smem, gbase, bstride, v, o, trash, nullptr, -1, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
+              S, smem, gbase, bstride, v, o, trash, nullptr, n, -1, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
         else
           grp_walk1<2, false, false>(
-              S, smem, gbase, bstride, v, o, trash, nullptr, -1, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
+              S, smem, gbase, bstride, v, o, trash, nullptr, n, -1, bos, len, nch, H, sv_t, h, tid, lane, lg, lr);
       } else {
         if (mode == 0)
-          grp_walk<VS, true, true>(S, smem, o, trash, track_state, tc, bos, len, nch, H, h, sw, wu, lane, lg, lr);
+          grp_walk<VS, true, true>(S, smem, o, trash, track_state, n, tc, bos, len, nch, H, h, sw, wu, lane, lg, lr);
         else if (mode == 1)
-          grp_walk<VS, false, true>(S, smem, o, trash, nullptr, -1, bos, len, nch, H, h, sw, wu, lane, lg, lr);
+          grp_walk<VS, false, true>(S, smem, o, trash, nullptr, n, -1, bos, len, nch, H, h, sw, wu, lane, lg, lr);
         else
-          grp_walk<VS, false, false>(S, smem, o, trash, nullptr, -1, bos, len, nch, H, h, sw, wu, lane, lg, lr);
+          grp_walk<VS, false, false>(S, smem, o, trash, nullptr, n, -1, bos, len, nch, H, h, sw, wu, lane, lg, lr);
       }
     }
     if (pass) {
-      if (grp == G - 1) {
-        ST* dst = ht + ((size_t)slots[0] * H + h) * hs;
+      if (grp == G_n - 1) {
+        ST* dst = ht + ((size_t)slots[n] * H + h) * hs;
 #pragma unroll
         for (int mt = 0; mt < 8; ++mt)
           st_state4(dst + (16 * sw + lr) * KD + 16 * mt + 4 * lg, S[mt]);
       }
+    } else if (G_n == 1) {
+      ST* dst = ht + ((size_t)slots[n] * H + h) * hs;
+#pragma unroll
+      for (int mt = 0; mt < 8; ++mt)
+        st_state4(dst + (16 * sw + lr) * KD + 16 * mt + 4 * lg, S[mt]);
     } else {
-      float* dst = gst + (size_t)mode * gs + ((size_t)(mode ? grp : 1) * H + h) * hs;
+      float* dst = gst_n + (size_t)mode * gs + ((size_t)(mode ? grp : 1) * H + h) * hs;
 #pragma unroll
       for (int mt = 0; mt < 8; ++mt)
         st_state4(dst + (16 * sw + lr) * KD + 16 * mt + 4 * lg, S[mt]);
@@ -2541,28 +2565,29 @@ KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws4, __launch_bounds__(256, 2), 4, SMEM_B4,
 KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws2_bf16, __launch_bounds__(512), 2, SMEM_B2, uint16_t)
 KDA_RECUR_WS_KERNEL(kda_recur_kernel_ws4_bf16, __launch_bounds__(256, 2), 4, SMEM_B4, uint16_t)
 
-// sequence-group passes of one long sequence (kda_recur_body_grp), same workgroup shapes as ws2 / ws4 / vs1
-#define KDA_RECUR_GRP_KERNEL(NAME, BOUND, VS, SMEM, ST)                                                            \
-  extern "C" __global__ void BOUND NAME(                                                                           \
-      const char* __restrict__ gbuf,                                                                               \
-      const uint16_t* __restrict__ v,                                                                              \
-      const ST* h0,                                                                                                \
-      const int* __restrict__ cu,                                                                                  \
-      const int* __restrict__ slots,                                                                               \
-      uint16_t* __restrict__ o,                                                                                    \
-      ST* ht,                                                                                                      \
-      float* __restrict__ track_state,                                                                             \
-      const long long* __restrict__ track_chunk_idx,                                                               \
-      float* __restrict__ gst,                                                                                     \
-      char* __restrict__ trash,                                                                                    \
-      int H,                                                                                                       \
-      int64_t sv_t,                                                                                                \
-      int G,                                                                                                       \
-      int gc,                                                                                                      \
-      int pass) {                                                                                                  \
-    __shared__ __attribute__((aligned(16))) char smem[SMEM];                                                       \
-    kda_recur_body_grp<VS>(                                                                                        \
-        smem, gbuf, v, h0, cu, slots, o, ht, track_state, track_chunk_idx, gst, trash, H, sv_t, G, gc, pass, BID); \
+// sequence-group passes of N >= 1 sequences (kda_recur_body_grp), same workgroup shapes as ws2 / ws4 / vs1
+#define KDA_RECUR_GRP_KERNEL(NAME, BOUND, VS, SMEM, ST)                                                               \
+  extern "C" __global__ void BOUND NAME(                                                                              \
+      const char* __restrict__ gbuf,                                                                                  \
+      const uint16_t* __restrict__ v,                                                                                 \
+      const ST* h0,                                                                                                   \
+      const int* __restrict__ cu,                                                                                     \
+      const int* __restrict__ slots,                                                                                  \
+      uint16_t* __restrict__ o,                                                                                       \
+      ST* ht,                                                                                                         \
+      float* __restrict__ track_state,                                                                                \
+      const long long* __restrict__ track_chunk_idx,                                                                  \
+      float* __restrict__ gst,                                                                                        \
+      char* __restrict__ trash,                                                                                       \
+      int H,                                                                                                          \
+      int N,                                                                                                          \
+      int64_t sv_t,                                                                                                   \
+      int G,                                                                                                          \
+      int gc,                                                                                                         \
+      int pass) {                                                                                                     \
+    __shared__ __attribute__((aligned(16))) char smem[SMEM];                                                          \
+    kda_recur_body_grp<VS>(                                                                                           \
+        smem, gbuf, v, h0, cu, slots, o, ht, track_state, track_chunk_idx, gst, trash, H, N, sv_t, G, gc, pass, BID); \
   }
 KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws2, __launch_bounds__(512), 2, SMEM_B2, float)
 KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws4, __launch_bounds__(256, 2), 4, SMEM_B4, float)
@@ -2571,11 +2596,27 @@ KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws2_bf16, __launch_bounds__(512), 2, SMEM_B2,
 KDA_RECUR_GRP_KERNEL(kda_recur_grp_ws4_bf16, __launch_bounds__(256, 2), 4, SMEM_B4, uint16_t)
 KDA_RECUR_GRP_KERNEL(kda_recur_grp_vs1_bf16, __launch_bounds__(512), 1, SMEM_B1, uint16_t)
 
-// entry states of the sequence groups, E_{g+1} = E_g M_g + B_g for g = 1..G-2 in fp32: one 512-thread
-// workgroup per (head, 16 value rows), wave w computes the key columns 16 w .. 16 w + 15
-extern "C" __global__ void __launch_bounds__(512) kda_recur_grp_scan(float* __restrict__ gst, int H, int G) {
+// entry states of the sequence groups, E_{g+1} = E_g M_g + B_g for g = 1..G_n-2 in fp32: one 512-thread
+// workgroup per (sequence, head, 16 value rows), wave w computes the key columns 16 w .. 16 w + 15
+extern "C" __global__ void __launch_bounds__(512) kda_recur_grp_scan(
+    float* __restrict__ gst,
+    const int* __restrict__ cu,
+    const int* __restrict__ slots,
+    int N,
+    int H,
+    int G,
+    int gc) {
   __shared__ float es[16 * 132];
-  const int h = BID >> 3;
+  const int nh = BID >> 3;
+  const int n = nh / H;
+  const int h = nh - n * H;
+  if (n >= N || slots[n] < 0) return;
+  const long tlen = (long)cu[n + 1] - (long)cu[n];
+  const int nch_all = (int)((tlen + KC - 1) / KC);
+  if (nch_all <= 0) return;
+  const int G_n_raw = (nch_all + gc - 1) / gc;
+  const int G_n = G_n_raw < G ? G_n_raw : G;
+  if (G_n <= 2) return;
   const int r0 = 16 * (BID & 7);
   const int w = TID >> 6;
   const int lane = TID & 63;
@@ -2583,10 +2624,11 @@ extern "C" __global__ void __launch_bounds__(512) kda_recur_grp_scan(float* __re
   const int lk = lane >> 4;
   const size_t hs = (size_t)KD * KD;
   const size_t gs = (size_t)G * H * hs;
+  float* const gst_n = gst + (size_t)n * 3 * gs;
   // this lane's operands of step g: M_g[4 s + lk][16 w + li] and B_g[r0 + 4 lk + r][16 w + li]
   auto load = [&](float* mv, float* bv, int g) {
-    const float* m = gst + 2 * gs + ((size_t)g * H + h) * hs + 16 * w + li;
-    const float* b = gst + gs + ((size_t)g * H + h) * hs + (size_t)r0 * KD + 16 * w + li;
+    const float* m = gst_n + 2 * gs + ((size_t)g * H + h) * hs + 16 * w + li;
+    const float* b = gst_n + gs + ((size_t)g * H + h) * hs + (size_t)r0 * KD + 16 * w + li;
 #pragma unroll
     for (int s = 0; s < 32; ++s)
       mv[s] = m[(4 * s + lk) * KD];
@@ -2594,11 +2636,11 @@ extern "C" __global__ void __launch_bounds__(512) kda_recur_grp_scan(float* __re
     for (int r = 0; r < 4; ++r)
       bv[r] = b[(4 * lk + r) * KD];
   };
-  const float* e1 = gst + ((size_t)H + h) * hs + (size_t)r0 * KD;
+  const float* e1 = gst_n + ((size_t)H + h) * hs + (size_t)r0 * KD;
   for (int i = TID; i < 16 * KD; i += 512)
     es[(i >> 7) * 132 + (i & 127)] = e1[i];
   SYNC();
-  for (int g = 1; g + 1 < G; ++g) {
+  for (int g = 1; g + 1 < G_n; ++g) {
     float mv[32], bv[4];
     load(mv, bv, g);
     f32x4 acc[4] = {zero4(), zero4(), zero4(), zero4()};
@@ -2606,7 +2648,7 @@ extern "C" __global__ void __launch_bounds__(512) kda_recur_grp_scan(float* __re
     for (int s = 0; s < 32; ++s)
       acc[s & 3] = MFMA4(es[li * 132 + 4 * s + lk], mv[s], acc[s & 3]);
     const f32x4 d = acc[0] + acc[1] + acc[2] + acc[3];
-    float* e = gst + ((size_t)(g + 1) * H + h) * hs + (size_t)r0 * KD + 16 * w + li;
+    float* e = gst_n + ((size_t)(g + 1) * H + h) * hs + (size_t)r0 * KD + 16 * w + li;
     SYNC();
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
@@ -2691,22 +2733,72 @@ static int kda_grp_vs(int64_t items, int64_t H, int ncu) {
   if (items * H * 2 <= ncu) return 2;
   return items * H <= ncu ? 1 : 0;
 }
-// sequence groups for one sequence: the most whose pass 0 (2 G - 3 items) fits, at least 8 chunks per group;
-// 0: the single chunk chain
-static int kda_grp_groups(int64_t T, int64_t H, int64_t N, int ncu) {
-  int G = 0;
-  for (int64_t g = 3; N == 1 && kda_grp_vs(2 * g - 3, H, ncu) && g * 8 * KC <= T; ++g)
-    G = (int)g;
-  return G;
+// upper bound on active (sequence, group) items across all N sequences in pass 0 / pass 1 without reading cu_seqlens
+static int64_t kda_grp_active_items(int64_t T, int64_t N, int64_t max_seqlen, int64_t g, int pass) {
+  if (N == 1) return pass ? (g - 1) : (2 * g - 3);
+  const int64_t c_max = (max_seqlen + KC - 1) / KC;
+  const int64_t gc = (c_max + g - 1) / g;
+  const int64_t c_tot = T / KC + N;
+  if (pass) {
+    const int64_t by_tot = c_tot / gc;
+    const int64_t by_n = N * (g - 1);
+    const int64_t bound = by_tot > (g - 1) ? by_tot : (g - 1);
+    return bound < by_n ? bound : by_n;
+  }
+  const int64_t by_n = N * (2 * g - 3);
+  const int64_t by_tot = N - 2 + 2 * (c_tot / gc);
+  const int64_t min_one_long = (2 * g - 3) + (N - 1);
+  const int64_t bound = by_tot > min_one_long ? by_tot : min_one_long;
+  return bound < by_n ? bound : by_n;
 }
-static int64_t kda_grp_state_bytes(int64_t T, int64_t H, int64_t N, int ncu) {
-  return 3 * (int64_t)kda_grp_groups(T, H, N, ncu) * H * KD * KD * 4;
+// sequence groups for N >= 1 sequences: for N == 1 keeps the single-sequence policy; for 2 <= N <= 16 picks the
+// group count G (with >= 8 chunks per group on the longest sequence) whose estimated two-pass depth beats the
+// non-grouped recurrence path on this CU count.  0: do not use KDA_GRP.
+static int kda_grp_groups(int64_t T, int64_t H, int64_t N, int64_t max_seqlen, int ncu) {
+  if (N <= 0 || N > 16) return 0;
+  if (N == 1) {
+    int G = 0;
+    for (int64_t g = 3; kda_grp_vs(2 * g - 3, H, ncu) && g * 8 * KC <= T; ++g)
+      G = (int)g;
+    return G;
+  }
+  const int64_t eff_max = (max_seqlen > 0 && max_seqlen <= T) ? max_seqlen : T;
+  const int64_t c_max = (eff_max + KC - 1) / KC;
+  auto vs_cost = [](int vs) -> int64_t {
+    return vs == 4 ? 100 : (vs == 2 ? 135 : 195);
+  };
+  const int64_t work = (T / KC + N) * H;
+  const bool balanced = c_max <= 2 || c_max * ncu <= 2 * work;
+  const int base_vs = (!balanced ? (c_max * ncu > 4 * work ? 4 : 2)
+                                 : (4 * N * H <= ncu ? 4 : (2 * N * H <= ncu ? 2 : 1)));
+  const int64_t base_waves = (base_vs * N * H + ncu - 1) / ncu;
+  const int64_t base_cost = c_max * vs_cost(base_vs) * (balanced ? base_waves : 1);
+  int best_g = 0;
+  int64_t best_cost = base_cost * 95 / 100;
+  for (int64_t g = 3; g * 8 * KC <= eff_max; ++g) {
+    const int64_t act0 = kda_grp_active_items(T, N, eff_max, g, 0);
+    const int vs0 = kda_grp_vs(act0, H, ncu);
+    if (vs0 == 0) break;
+    const int64_t act1 = kda_grp_active_items(T, N, eff_max, g, 1);
+    const int vs1 = kda_grp_vs(act1, H, ncu);
+    if (vs1 == 0) continue;
+    const int64_t gc = (c_max + g - 1) / g;
+    const int64_t cost = gc * (vs_cost(vs0) + vs_cost(vs1)) + (g - 2) * 150 + 300;
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_g = (int)g;
+    }
+  }
+  return best_g;
+}
+static int64_t kda_grp_state_bytes(int64_t T, int64_t H, int64_t N, int64_t max_seqlen, int ncu) {
+  return 3 * N * (int64_t)kda_grp_groups(T, H, N, max_seqlen, ncu) * H * KD * KD * 4;
 }
 
 enum KdaPath { KDA_FUSED, KDA_GRP, KDA_WS4, KDA_WS2, KDA_VS2, KDA_VS1 };
 
 // The thresholds are tuned on MI355X (256 CUs) for 1..128 sequences of 64..64K tokens with 12 and 24 heads.
-// N is the sequence count the path is chosen for; allow_grp is false when the batch may hold more than one sequence
+// N is the sequence count the path is chosen for; allow_grp is false when N is a padded graph bound.
 static KdaPath
 kda_recur_path(int64_t T, int64_t H, int64_t N, int64_t max_seqlen, bool tracking, bool allow_grp, int ncu) {
   const int64_t pairs = N * H;
@@ -2717,7 +2809,7 @@ kda_recur_path(int64_t T, int64_t H, int64_t N, int64_t max_seqlen, bool trackin
   // pipelined fused kernel: balanced batches with at least 3/4 pair per CU, or short sequences
   if (!tracking && balanced && (4 * pairs >= 3 * ncu || chain <= 1 || (chain <= 2 && 2 * pairs >= ncu)))
     return KDA_FUSED;
-  if (allow_grp && kda_grp_groups(T, H, N, ncu)) return KDA_GRP;
+  if (allow_grp && kda_grp_groups(T, H, N, max_seqlen, ncu)) return KDA_GRP;
   if (tracking) return 2 * pairs <= ncu ? KDA_VS2 : KDA_VS1;
   // a long chain dominates: split its value columns over two or four workgroups
   if (!balanced) return chain * ncu > 4 * work ? KDA_WS4 : KDA_WS2;
@@ -2820,12 +2912,16 @@ static void kda_fwd_launch(
       nwork);
   switch (path) {
     case KDA_GRP: {
-      const int G = kda_grp_groups(T, H, N, ncu);
+      const int eff_max = (max_seqlen > 0 && max_seqlen <= T) ? max_seqlen : T;
+      const int G = kda_grp_groups(T, H, N, eff_max, ncu);
       float* gst = (float*)(trash + 4096);
-      const int gc = ((T + KC - 1) / KC + G - 1) / G;
+      const int gc = ((eff_max + KC - 1) / KC + G - 1) / G;
       for (int pass = 0; pass < 2; ++pass) {
-        const int items = pass ? G - 1 : 2 * G - 3;
-        if (pass) hipLaunchKernelGGL(kda_recur_grp_scan, dim3(H * 8), dim3(512), 0, stream, gst, H, G);
+        const int items = N * (pass ? G - 1 : 2 * G - 3);
+        const int64_t active = kda_grp_active_items(T, N, eff_max, G, pass);
+        if (pass)
+          hipLaunchKernelGGL(
+              kda_recur_grp_scan, dim3(N * H * 8), dim3(512), 0, stream, gst, cu, slots, N, H, G, gc);
 #define KDA_LAUNCH_GRP(KN, VS)         \
   hipLaunchKernelGGL(                  \
       KN,                              \
@@ -2845,11 +2941,12 @@ static void kda_fwd_launch(
       gst,                             \
       trash,                           \
       H,                               \
+      N,                               \
       sv_t,                            \
       G,                               \
       gc,                              \
       pass)
-        const int vs = kda_grp_vs(items, H, ncu);
+        const int vs = kda_grp_vs(active, H, ncu);
         if (vs == 4)
           KDA_LAUNCH_GRP(K::grp_ws4, 4);
         else if (vs == 2)
@@ -2992,7 +3089,9 @@ void kda_prefill_gfx950(
 
   const int ncu = host::runtime::get_sm_count(device.unwrap().device_id);
   const int64_t gbuf_bytes = (T / KC + N) * H * GB_BYTES;
-  auto workspace = ffi::alloc_workspace_tensor(gbuf_bytes + 4096 + kda_grp_state_bytes(T, H, N, ncu), q.device());
+  const int64_t eff_max = (max_seqlen > 0 && max_seqlen <= T) ? max_seqlen : T;
+  const int64_t grp_bytes = path_seqs > 0 ? 0 : kda_grp_state_bytes(T, H, N, eff_max, ncu);
+  auto workspace = ffi::alloc_workspace_tensor(gbuf_bytes + 4096 + grp_bytes, q.device());
   const hipStream_t stream = LaunchKernel::resolve_device(q.device());
 
   const auto launch = [&](auto* state) {

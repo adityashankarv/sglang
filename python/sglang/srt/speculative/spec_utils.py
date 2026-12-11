@@ -1253,6 +1253,13 @@ def commit_mamba_states_after_verify(
                 "request-scoped ring without rows"
             )
             ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
+        lazy_armed = (
+            ring_indices is None
+            and getattr(mamba_pool, "_kda_lazy_fold_armed", False)
+            and getattr(mamba_pool, "replayssm_pending_accept_len", None) is not None
+        )
+        if lazy_armed:
+            mamba_pool._kda_lazy_fold_dirty = True
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
@@ -1263,6 +1270,10 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            pending_accept_len=(
+                mamba_pool.replayssm_pending_accept_len if lazy_armed else None
+            ),
+            lazy_start_layer=(mamba_pool._kda_lazy_start_layer if lazy_armed else 0),
         )
         return
 

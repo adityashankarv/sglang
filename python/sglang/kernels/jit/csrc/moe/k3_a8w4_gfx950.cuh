@@ -636,7 +636,8 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
 
   const auto a_rsrc = make_rsrc(p.inter, (uint64_t)live_m * BM * p.I);
   const auto as_rsrc = make_rsrc(p.inter_scale, (uint64_t)live_m * BM * (p.I / 32));
-  const auto y_rsrc = make_rsrc(p.y, (uint64_t)p.y_rows * p.N * 2);
+  const uint64_t y_chunk_bytes = (uint64_t)p.y_rows * (uint64_t)C::BN * 2u;
+  const auto y_rsrc = make_rsrc(p.y + (size_t)chunk * (size_t)p.y_rows * (size_t)C::BN, y_chunk_bytes);
 
   // A of block blk -> LDS slot by DMA: wave load g covers k-step s, rows 8 * rg .. + 7; lane l lands at
   // byte 16 l of it = row 8 rg + l / 8, swizzled chunk l % 8, so it fetches chunk (l % 8) ^ (row & 7).
@@ -685,7 +686,7 @@ __global__ __launch_bounds__(NW * 64, 4) void down_ws_kernel(const DownParams p)
       *reinterpret_cast<u32x4*>(base + C::A_BYTES + tid * 16) = o;
       const int tok = st_sid & 0xFFFFFF, topk_slot = (int)((u32)st_sid >> 24);
       const int prow = blk * BM + tid;
-      const u32 yoff = ((u32)chunk * (u32)p.y_rows + (u32)prow) * (u32)C::BN * 2u;
+      const u32 yoff = (u32)prow * (u32)C::BN * 2u;
       *reinterpret_cast<u32*>(base + C::A_BYTES + BM * 16 + tid * 4) = tok < p.T ? yoff : kOffDrop;
       if (chunk == 0 && tok < p.T) p.pos[tok * p.topk + topk_slot] = prow;
     }
@@ -773,9 +774,11 @@ __global__ __launch_bounds__(256) void reduce_kernel(
     int y_rows) {
   const int tok = blockIdx.x;
   const float* wt = w + (size_t)tok * TOPK;
-  const auto y_rsrc = make_rsrc(y, y_bytes);
+  const bool per_chunk_rsrc = chunk_cols >= 512 && (chunk_cols & 511) == 0;
+  const uint64_t y_chunk_bytes = (uint64_t)y_rows * (uint64_t)chunk_cols * 2u;
+  const auto y_rsrc_full = make_rsrc(y, y_bytes);
   float ws[TOPK];
-  u32 row_off[TOPK];  // byte offset of each slot's row: y stays under 4 GB
+  u32 row_off[TOPK];  // byte offset of each slot's row within its column chunk
 #pragma unroll
   for (int s = 0; s < TOPK; ++s) {
     ws[s] = wt[s];
@@ -783,9 +786,18 @@ __global__ __launch_bounds__(256) void reduce_kernel(
     row_off[s] = (pos ? (u32)pos[tok * TOPK + s] : (u32)(tok * TOPK + s)) * (u32)(chunk_cols ? chunk_cols : N) * 2u;
   }
   for (int c = threadIdx.x; c < N / 8; c += blockDim.x) {
-    const u32 col_off =
-        chunk_cols ? ((u32)(c * 8 / chunk_cols) * (u32)y_rows * (u32)chunk_cols + (u32)(c * 8 % chunk_cols)) * 2u
-                   : (u32)c * 16u;
+    __amdgpu_buffer_rsrc_t y_rsrc = y_rsrc_full;
+    u32 col_off;
+    if (per_chunk_rsrc) {
+      // chunk_cols is a multiple of 512 (64 lanes x 8 bf16), so every lane in a wave64 shares one chunk
+      const u32 chunk = to_sgpr((u32)(c * 8 / chunk_cols));
+      y_rsrc = make_rsrc(y + (size_t)chunk * (size_t)y_rows * (size_t)chunk_cols, y_chunk_bytes);
+      col_off = (u32)(c * 8 % chunk_cols) * 2u;
+    } else {
+      col_off =
+          chunk_cols ? ((u32)(c * 8 / chunk_cols) * (u32)y_rows * (u32)chunk_cols + (u32)(c * 8 % chunk_cols)) * 2u
+                     : (u32)c * 16u;
+    }
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int s = 0; s < TOPK; ++s) {
@@ -1189,7 +1201,8 @@ __global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 2)) void down_ws_a4w4_kern
 
   const auto a_rsrc = make_rsrc(p.inter, (uint64_t)live_m * BM * i_bytes);
   const auto as_rsrc = make_rsrc(p.inter_scale, (uint64_t)live_m * BM * (p.I / 32));
-  const auto y_rsrc = make_rsrc(p.y, (uint64_t)p.y_rows * (uint64_t)p.N * 2u);
+  const uint64_t y_chunk_bytes = (uint64_t)p.y_rows * (uint64_t)C::BN * 2u;
+  const auto y_rsrc = make_rsrc(p.y + (size_t)chunk * (size_t)p.y_rows * (size_t)C::BN, y_chunk_bytes);
 
   u32 st_sc[KS];
   int st_sid = 0;
@@ -1233,7 +1246,7 @@ __global__ __launch_bounds__(NW * 64, (BM <= 64 ? 4 : 2)) void down_ws_a4w4_kern
       *reinterpret_cast<u32x4*>(base + C::A_BYTES + tid * 16) = o;
       const int tok = st_sid & 0xFFFFFF, topk_slot = (int)((u32)st_sid >> 24);
       const int prow = blk * BM + tid;
-      const u32 yoff = ((u32)chunk * (u32)p.y_rows + (u32)prow) * (u32)C::BN * 2u;
+      const u32 yoff = (u32)prow * (u32)C::BN * 2u;
       *reinterpret_cast<u32*>(base + C::A_BYTES + BM * 16 + tid * 4) = tok < p.T ? yoff : kOffDrop;
       if (chunk == 0 && tok < p.T) p.pos[tok * p.topk + topk_slot] = prow;
     }
@@ -1537,6 +1550,7 @@ struct K3A8W4MoE {
     // 8 waves x 64 columns a workgroup: hidden splits into 512-column chunks
     RuntimeCheck(p.N % 512 == 0, "hidden must be a multiple of 512, got ", p.N);
     RuntimeCheck(S_.unwrap() >= B_.unwrap() * block_m, "max_sorted below max_blocks * block_m");
+    RuntimeCheck(S_.unwrap() * 512 * 2 < (int64_t{1} << 32), "y chunk must stay under 4 GB");
     p.inter = static_cast<const uint8_t*>(inter.data_ptr());
     p.inter_scale = static_cast<const uint8_t*>(inter_scale.data_ptr());
     p.w = static_cast<const uint8_t*>(w.data_ptr());
@@ -1786,6 +1800,7 @@ struct K3A8W4MoE {
     RuntimeCheck(EN_.unwrap() == E_.unwrap() * N_.unwrap(), "w_scale rows");
     RuntimeCheck(p.N % 512 == 0, "hidden must be a multiple of 512, got ", p.N);
     RuntimeCheck(S_.unwrap() >= B_.unwrap() * block_m, "max_sorted below max_blocks * block_m");
+    RuntimeCheck(S_.unwrap() * 512 * 2 < (int64_t{1} << 32), "y chunk must stay under 4 GB");
     p.inter = static_cast<const uint8_t*>(inter.data_ptr());
     p.inter_scale = static_cast<const uint8_t*>(inter_scale.data_ptr());
     p.w = static_cast<const uint8_t*>(w.data_ptr());
@@ -1845,7 +1860,9 @@ struct K3A8W4MoE {
     RuntimeCheck(chunk_cols > 0 && chunk_cols % 8 == 0 && N_.unwrap() % chunk_cols == 0, "chunk_cols");
     const auto stream = LaunchKernel::resolve_device(device_.unwrap());
     if (T_.unwrap() == 0) return;
-    RuntimeCheck(R_.unwrap() * N_.unwrap() * 2 < (int64_t{1} << 32), "y must stay under 4 GB");
+    const int64_t rsrc_bytes =
+        (chunk_cols >= 512 && (chunk_cols & 511) == 0) ? R_.unwrap() * chunk_cols * 2 : R_.unwrap() * N_.unwrap() * 2;
+    RuntimeCheck(rsrc_bytes < (int64_t{1} << 32), "y chunk must stay under 4 GB");
     k3_a8w4::launch_reduce<16>(
         static_cast<const uint16_t*>(y.data_ptr()),
         static_cast<uint64_t>(R_.unwrap() * N_.unwrap() * 2),

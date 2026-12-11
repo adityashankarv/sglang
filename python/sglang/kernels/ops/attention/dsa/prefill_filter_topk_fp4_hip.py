@@ -115,6 +115,17 @@ def _get_filter_fp4_workspaces(
     )
 
 
+_FP4_TARGET_BLOCKS = 65536
+_FP4_MAX_SPLITS = 64
+_FP4_MIN_SPLIT_TILES = 32
+
+
+def _splits_fp4(blocks: int, keys: int) -> int:
+    """Shares of the key window per FP4 row group (higher parallelism for long cached KV)."""
+    want = -(-_FP4_TARGET_BLOCKS // max(blocks, 1))
+    return max(1, min(want, _FP4_MAX_SPLITS, keys // (_FP4_MIN_SPLIT_TILES * _TILE)))
+
+
 def prefill_filter_topk_fp4(
     q_fp4,
     weights: torch.Tensor,
@@ -126,7 +137,7 @@ def prefill_filter_topk_fp4(
     out: torch.Tensor,
     offsets: Optional[torch.Tensor] = None,
     *,
-    rows_per_wave: int = 4,
+    rows_per_wave: int = 2,
     splits: Optional[int] = None,
     sigmas: float = SIGMAS,
 ) -> None:
@@ -156,7 +167,7 @@ def prefill_filter_topk_fp4(
     )  # fmt: skip
     select.threshold(sample, ks, ke, thr, cnt, n_kv, SAMPLE_STRIDE, topk, sigmas)
     if splits is None:
-        splits = _splits(blocks, n_kv)
+        splits = _splits_fp4(blocks, n_kv)
     score.filter(
         qp, qs, kv, w, float(weight_scale), ks, ke, thr, cand, cnt, splits
     )
